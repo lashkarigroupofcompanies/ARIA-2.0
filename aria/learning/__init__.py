@@ -1,4 +1,5 @@
 """Causal recurrent graph decoder with transactionally saved training state."""
+import numpy as np
 import heapq
 import io
 import math
@@ -153,21 +154,29 @@ class Learner(nn.Module):
 
     @torch.no_grad()
     def retrieve(self, anchors, context, budget=8):
-        def expand(prefixes):
-            for nodes, kinds in prefixes:
-                rows = self.db.execute("""
-                    SELECT target, CASE WHEN weight<0 THEN 'inhibits' ELSE 'sequence' END
-                    FROM edges WHERE source=? AND weight!=0
-                    UNION ALL SELECT target,kind FROM relations WHERE source=?
-                """, (nodes[-1], nodes[-1]))
-                while chunk := rows.fetchmany(256):
-                    scores = (self.words.weight[[r[0] for r in chunk]] @ context).tolist()
-                    for (target, kind), score in zip(chunk, scores):
-                        if target not in nodes:
-                            yield score, ((*nodes, target), (*kinds, kind))
-        first = [p for _, p in heapq.nlargest(budget, expand(((a,), ()) for a in anchors))]
-        second = [p for _, p in heapq.nlargest(budget, expand(first))]
-        return first + second
+        if not anchors or budget <= 0:
+            return []
+        kinds = ("sequence", "inhibits", "bridge")
+        scores = (self.words.weight[:self.last_id+1] @ context).cpu().numpy()
+
+        def hop(prefixes):
+            winners = []
+            for nodes, relations in prefixes:
+                ids, types = self.memory.retrieval_edges(nodes[-1])
+                values = scores[ids]
+                for n in nodes:
+                    values[ids == n] = -np.inf
+                if len(values) > budget:
+                    cut = np.partition(values, -budget)[-budget]
+                    indexes = np.flatnonzero((values >= cut) & (values > -np.inf))
+                else:
+                    indexes = np.flatnonzero(values > -np.inf)
+                winners.extend((float(values[i]), (nodes+(int(ids[i]),),
+                               relations+(kinds[types[i]],))) for i in indexes)
+            return [p for _, p in heapq.nlargest(budget, winners)]
+
+        first = hop([((n,), ()) for n in anchors])
+        return first + hop(first)
 
     def spelling_context(self, states):
         if states is None:

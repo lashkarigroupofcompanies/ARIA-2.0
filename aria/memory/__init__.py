@@ -1,6 +1,8 @@
 """Disk-backed directed graph. One transaction owns each training batch."""
 
 from contextlib import contextmanager
+from collections import OrderedDict
+import numpy as np
 import math
 import sqlite3
 
@@ -9,6 +11,8 @@ from ..frequency import Frequency
 
 class Memory:
     def __init__(self, path):
+        self._cache = OrderedDict()
+        self._cache_bytes = 0
         self._db = sqlite3.connect(path, isolation_level=None, timeout=30)
         try:
             self._db.execute("PRAGMA foreign_keys = ON")
@@ -46,6 +50,30 @@ class Memory:
             self.close()
             raise
 
+    def _discard(self, source):
+        item = self._cache.pop(source, None)
+        if item is not None:
+            self._cache_bytes -= item[2]
+
+    def retrieval_edges(self, source):
+        if source in self._cache:
+            self._cache.move_to_end(source)
+            return self._cache[source][:2]
+        rows = self._db.execute("""SELECT target, CASE WHEN weight<0 THEN 1 ELSE 0 END
+               FROM edges WHERE source=? AND weight!=0
+               UNION ALL SELECT target, CASE kind WHEN 'inhibits' THEN 1 ELSE 2 END
+               FROM relations WHERE source=?""", (source, source)).fetchall()
+        ids = np.fromiter((r[0] for r in rows), np.int64, len(rows))
+        types = np.fromiter((r[1] for r in rows), np.uint8, len(rows))
+        cost = ids.nbytes + types.nbytes + 512
+        limit = 32 * 1024**2
+        if self._db.in_transaction and cost <= limit:
+            while self._cache_bytes + cost > limit:
+                self._discard(next(iter(self._cache)))
+            self._cache[source] = ids, types, cost
+            self._cache_bytes += cost
+        return ids, types
+
     def close(self):
         self._db.close()
 
@@ -75,6 +103,9 @@ class Memory:
         except BaseException:
             self._db.rollback()
             raise
+        finally:
+            self._cache.clear()
+            self._cache_bytes = 0
 
     def add_edges(self, updates):
         """Stream (source ID, target ID, signed weight delta) inside batch()."""
@@ -85,6 +116,9 @@ class Memory:
             for source, target, delta in updates:
                 if not math.isfinite(delta):
                     raise ValueError("Edge delta must be finite")
+                entry = self._cache.get(source)
+                if entry is not None and (delta <= 0 or not np.any((entry[0] == target) & (entry[1] == 0))):
+                    self._discard(source)
                 yield source, target, delta
 
         self._db.executemany(
@@ -101,8 +135,10 @@ class Memory:
     def link(self, source, target, kind):
         if not self._db.in_transaction:
             raise RuntimeError("Write relations inside a batch")
+        self._discard(source)
         pairs = [(source, target, kind)]
         if kind == "bridge":
+            self._discard(target)
             pairs.append((target, source, kind))
         self._db.executemany("INSERT OR IGNORE INTO relations VALUES (?,?,?)", pairs)
 
@@ -120,6 +156,8 @@ class Memory:
         """Prune weak signed numeric edges; preserve explicit relations and stable IDs."""
         if not self._db.in_transaction or not math.isfinite(threshold) or threshold < 0:
             raise ValueError("Prune inside a batch with a finite nonnegative threshold")
+        self._cache.clear()
+        self._cache_bytes = 0
         removed = self._db.execute("DELETE FROM edges WHERE abs(weight) < ?", (threshold,)).rowcount
         if inactive_after is not None:
             if inactive_after < 1:
