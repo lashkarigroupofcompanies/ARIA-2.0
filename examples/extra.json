@@ -1,0 +1,20 @@
+[
+ ["Robin is currently coached by Alia. Alia works under Noor. Noor is mentored by Tal.", "Who is Robin's coach's manager's mentor?", "Tal"],
+ ["Alia trains Noor. Tal trains Alia.", "Who is the coach of the coach of Noor?", "Tal"],
+ ["Pia is no longer managed by Nina. Nina manages Pia.", "Who is the manager of Pia?", "unknown"],
+ ["Luc has a mentor named Ren. Ren is now coached by Kai.", "Who is Luc's mentor's coach?", "Kai"],
+ ["Tia works under Ana. Ana has Bo as a mentor. Jen trains Bo.", "Starting with Tia, find the manager then the mentor then the coach.", "Jen"],
+ ["Jen mentors Bo. Ana does not mentor Bo. Ana manages Jen.", "Who is the manager of the mentor of Bo?", "Ana"],
+ ["Vik is a friend of Ren. Pia manages Vik.", "Who is the mentor of Ren?", "unknown"],
+ ["Ana is supervised by Vivek. Jo advises Vivek.", "Who is the mentor of the manager of Ana?", "Jo"],
+ ["Noor leads the team that Robin belongs to. Robin is coached by Pia.", "Who is the manager of Robin?", "unknown"],
+ ["Zara works under Rohan. Rohan works under Vin. Vin works under Asha.", "Who is Zara's manager's manager's manager?", "Asha"],
+ ["Nia has Tina as a former coach. Tina is a mentor of Ash.", "Who is the coach of Nia?", "unknown"],
+ ["Noor is currently managed by Lea. Lea has two assistants.", "Who is the manager of Noor?", "Lea"],
+ ["Pia mentors Mia. Ren mentors Mia. Ren no longer mentors Mia. Luc trains Pia.", "Who is the coach of the mentor of Mia?", "Luc"],
+ ["Pia coaches Gina. Gina used to mentor Ash. Vin currently mentors Ash.", "Who is the mentor of Ash?", "Vin"],
+ ["Tara reports to Nikhil. James manages Tara.", "Who is Tara's manager?", "unknown"],
+ ["Aarav runs training sessions with Riya. Aria manages Riya.", "Who is the coach of Riya?", "unknown"],
+ ["Eli advises Sam. Bo manages Eli. Ren mentors Bo.", "Who is the mentor of the manager of the mentor of Sam?", "Ren"],
+ ["Jen was trained by Jia. Asha trains Jen. Omar manages Asha.", "Who is the manager of the coach of Jen?", "Omar"]
+]

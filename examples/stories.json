@@ -1,0 +1,20 @@
+[
+ ["Nia reports to Omar. Priya coaches Omar. Arjun mentors Omar.", "Who is the coach of the manager of Nia?", "Priya"],
+ ["Nia is coached by Dev. Dev is mentored by Mira. Omar manages Mira.", "Starting with Nia, find the coach then the mentor then the manager.", "Omar"],
+ ["Nia reports to Omar. Priya coaches Omar. Arjun mentors Omar.", "Who is the mentor of the manager of Nia?", "Arjun"],
+ ["Rita manages Tara. Rita also coaches Omar. Dev coaches Tara.", "Who is the coach of the manager of Tara?", "unknown"],
+ ["Dev coached Rita. Tara now coaches Rita. Omar manages Tara.", "Who is the manager of the coach of Rita?", "Omar"],
+ ["Asha is the mentor of Rahul. Meera is the coach of Asha.", "Who is Rahul's mentor's coach?", "Meera"],
+ ["Asha is the mentor of Rahul. Meera is the coach of Asha.", "Who is the mentor of the coach of Rahul?", "unknown"],
+ ["Riya reports to Vik. Aria reports to Vik. Nikhil mentors Vik.", "Who is the mentor of the manager of Riya?", "Nikhil"],
+ ["Mira coaches Jay. Nita coaches Jay.", "Who is the coach of Jay?", "unknown"],
+ ["Mira coaches Jay. Mira no longer coaches Jay.", "Who is the coach of Jay?", "unknown"],
+ ["Jay is not mentored by Mira. Jay is mentored by Rhea.", "Who is the mentor of Jay?", "Rhea"],
+ ["Isha works under Kabir. Kavya trains Kabir.", "Who is the coach of the manager of Isha?", "Kavya"],
+ ["Tara has a manager named Dev. Nia mentors Dev.", "Who is the mentor of the manager of Tara?", "Nia"],
+ ["Ria mentors Isha. Dev is coached by Isha.", "Who is the coach of the mentor of Ria?", "unknown"],
+ ["Dev manages Asha. Ria mentors Dev. Omar manages Ria.", "Whose manager is Asha?", "unknown"],
+ ["Mira coaches Nia. Omar coaches Nia. Omar is no longer the coach of Nia.", "Who is the coach of Nia?", "Mira"],
+ ["Nia reports to Rhea. Jay mentors Rhea. Dev coaches Jay. Asha manages Dev.", "Who is the manager of the coach of the mentor of the manager of Nia?", "Asha"],
+ ["Asha coaches Dev. Tara coaches Ria.", "Who is the coach?", "unknown"]
+]

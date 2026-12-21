@@ -1,0 +1,10 @@
+{
+  "run.py": "8fc57e6087eb444e72c445b8f699d9f3708276154ef1a1a4ca0a4641e906f0f0",
+  "aria/query/__init__.py": "6783ecff82a3fbbc2fd7f5c1893335078a20090af7673fe3522bb1783ee3aec9",
+  "aria/learning/__init__.py": "bfbd2569fb3af0ccec8e5b2a27eb4eb246da47c8db09a9f9a5375e369329d73a",
+  "aria/learning/spelling.py": "3f03409102fc325f548f8ac55afa8f8c8cb6e83ed2b4eaa51e10fdfba7f3246d",
+  "aria/memory/__init__.py": "55ff032b023d3e8c2198fb53697a1ad12b32bb0e432888322d5a02ac18389115",
+  "aria/attention/__init__.py": "78a2b421350772bf3920e38ab9b70cf51d5c837780f84dc19d69372d76e2cecf",
+  "aria/attention/reader.py": "27e012723ac83084f6c49b291e667d5f22da918cd20ad63e894d06be16636ba4",
+  "aria/frequency/__init__.py": "dce8cde4546b09dca174420fdc9ec4b9d1995bc2d139f9a38232ed7b492eb43d"
+}
