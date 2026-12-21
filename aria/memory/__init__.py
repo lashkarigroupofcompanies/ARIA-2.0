@@ -9,6 +9,13 @@ import sqlite3
 from ..frequency import Frequency
 
 
+_UPSERT = (
+    "INSERT INTO edges VALUES (?, ?, ?) ON CONFLICT(source, target) "
+    "DO UPDATE SET weight = edges.weight + excluded.weight"
+)
+_CACHE_LIMIT = 32 * 1024**2
+
+
 class Memory:
     def __init__(self, path):
         self._cache = OrderedDict()
@@ -59,18 +66,26 @@ class Memory:
         if source in self._cache:
             self._cache.move_to_end(source)
             return self._cache[source][:2]
-        rows = self._db.execute("""SELECT target, CASE WHEN weight<0 THEN 1 ELSE 0 END
-               FROM edges WHERE source=? AND weight!=0
-               UNION ALL SELECT target, CASE kind WHEN 'inhibits' THEN 1 ELSE 2 END
+        rows = self._db.execute("""SELECT * FROM (
+                   SELECT target, CASE WHEN weight<0 THEN 1 ELSE 0 END
+                   FROM edges WHERE source=? AND weight!=0 ORDER BY target
+               )
+               UNION ALL SELECT target, CASE kind WHEN 'inhibits' THEN 2 ELSE 3 END
                FROM relations WHERE source=?""", (source, source)).fetchall()
         ids = np.fromiter((r[0] for r in rows), np.int64, len(rows))
         types = np.fromiter((r[1] for r in rows), np.uint8, len(rows))
+        # Keep the numeric/explicit boundary so inserts can preserve edge
+        # order, including distinct relations pointing to the same target.
+        numeric = len(ids)
+        if numeric and types[-1] >= 2:
+            numeric = int(np.argmax(types >= 2))
+            types[numeric:] -= 1
         cost = ids.nbytes + types.nbytes + 512
-        limit = 32 * 1024**2
+        limit = _CACHE_LIMIT
         if self._db.in_transaction and cost <= limit:
             while self._cache_bytes + cost > limit:
                 self._discard(next(iter(self._cache)))
-            self._cache[source] = ids, types, cost
+            self._cache[source] = ids, types, cost, numeric
             self._cache_bytes += cost
         return ids, types
 
@@ -121,10 +136,7 @@ class Memory:
                     self._discard(source)
                 yield source, target, delta
 
-        self._db.executemany(
-            "INSERT INTO edges VALUES (?, ?, ?) ON CONFLICT(source, target) "
-            "DO UPDATE SET weight = edges.weight + excluded.weight", rows()
-        )
+        self._db.executemany(_UPSERT, rows())
 
     def neighbours(self, source):
         """Iterate outgoing (target ID, weight) rows using the primary key."""
@@ -146,7 +158,37 @@ class Memory:
         """Reactivate archived evidence and track first observations for optional aging."""
         old = self._db.execute("DELETE FROM dormant_edges WHERE source=? AND target=? RETURNING weight",
                                (source,target)).fetchone()
-        self.add_edges([(source,target,1. + (old[0] if old else 0.))])
+        delta = 1. + (old[0] if old else 0.)
+        entry = self._cache.get(source)
+        if entry is None or entry[3] < 128:
+            self.add_edges([(source, target, delta)])
+        else:
+            # A common token can have tens of thousands of outgoing edges.
+            # Avoid rebuilding all those Python rows after seeing one new edge.
+            ids, types, cost, numeric = entry
+            at = int(ids[:numeric].searchsorted(target))
+            exists = at < numeric and ids[at] == target
+            self._discard(source)
+            weight = self._db.execute(
+                _UPSERT + " RETURNING weight", (source, target, delta)
+            ).fetchone()[0]
+            if weight == 0:
+                return self._finish_observation(source, target)
+            kind = int(weight < 0)
+            if not exists:
+                ids = np.insert(ids, at, target)
+                types = np.insert(types, at, kind)
+                numeric += 1
+                cost = ids.nbytes + types.nbytes + 512
+            elif types[at] != kind:
+                types = types.copy()
+                types[at] = kind
+            if self._cache_bytes + cost <= _CACHE_LIMIT:
+                self._cache[source] = ids, types, cost, numeric
+                self._cache_bytes += cost
+        self._finish_observation(source, target)
+
+    def _finish_observation(self, source, target):
         self._db.execute("INSERT INTO graph_clock VALUES (1,1) ON CONFLICT(id) DO UPDATE SET tick=tick+1")
         self._db.execute("DELETE FROM single_use WHERE source=? AND target=?", (source,target))
         self._db.execute("""INSERT INTO single_use SELECT source,target,tick FROM edges,graph_clock

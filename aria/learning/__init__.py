@@ -402,7 +402,29 @@ class Learner(nn.Module):
                 tuple(x.detach() for x in occurrences),
             )
 
-        for token in tokens:
+        def scheduled_tokens():
+            # Only independent spelling inputs are batched. Token registration,
+            # retrieval, evidence and optimizer steps stay strictly sequential.
+            from itertools import islice
+
+            iterator = iter(tokens)
+            while True:
+                chunk = list(islice(iterator, min(64, window - len(losses))))
+                if not chunk:
+                    return
+                if self.spelling_ready:
+                    surfaces = [previous_surface, *chunk[:-1]]
+                    words = dict.fromkeys(
+                        s for s in surfaces if s and s not in (ASK, REPLY, END)
+                        and s not in batch.spelling
+                    )
+                    if len(words) > 1:
+                        batch.spelling.update(self.spelling.encode_many(words))
+                # A capacity expansion can end a window early. update() replaces
+                # batch, so remaining tokens then use fresh single-word lookups.
+                yield from chunk
+
+        for token in scheduled_tokens() if fast else tokens:
             target = self.memory.frequency.lookup(token)
             if (
                 target is None

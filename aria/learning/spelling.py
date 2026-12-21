@@ -18,6 +18,30 @@ class Spelling(nn.Module):
         _, state = self.sequence(self.bytes(self.ids(word))[:, None])
         return state[0, 0]
 
+    def encode_many(self, words):
+        """Independent UTF-8 sequences, one GRU call per group of normal words."""
+        # Do not pad a whole window up to a single very long URL or identifier.
+        data = {w: w.encode("utf-8") for w in words}
+        normal = [w for w, b in data.items() if 0 < len(b) <= 64]
+        if len(normal) < 2:
+            return {w: self.encode(w) for w in data}
+        lengths = [len(data[w]) for w in normal]
+        width = max(lengths)
+        device = self.bytes.weight.device
+        ids = torch.tensor(
+            [list(data[w].ljust(width, b"\0")) for w in normal],
+            dtype=torch.long, device=device,
+        )
+        # The GRU is unidirectional. Select the last real output, before padding.
+        outputs, _ = self.sequence(self.bytes(ids.T))
+        rows = torch.tensor(lengths, device=device) - 1
+        states = outputs[rows, torch.arange(len(normal), device=device)]
+        result = dict(zip(normal, states.unbind(0)))
+        for w in data:
+            if w not in result:
+                result[w] = self.encode(w)
+        return result
+
     def loss(self, word, context):
         data = self.ids(word)
         boundary = data.new_tensor([256])

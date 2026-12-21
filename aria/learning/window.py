@@ -20,9 +20,15 @@ class Window:
     def lookup(self, weight, indices):
         # Separate small leaves avoid one full embedding gradient per read.
         # Once the projection gradient is ready we sum every read back into it.
-        ix = torch.as_tensor(indices, device=weight.device, dtype=torch.long)
-        rows = weight.detach().index_select(0, ix).requires_grad_(True)
-        self.reads.append((ix, rows))
+        # A scalar source is already known on the host. Slice its row without
+        # launching index_select or sending a one-element index to the GPU.
+        if len(indices) == 1:
+            rows = weight.detach().narrow(0, indices[0], 1)
+        else:
+            ix = torch.as_tensor(indices, device=weight.device, dtype=torch.long)
+            rows = weight.detach().index_select(0, ix)
+        rows.requires_grad_(True)
+        self.reads.append((tuple(indices), rows))
         return rows
 
     def predict(self, hidden, token, size):
@@ -55,4 +61,5 @@ class Window:
         if weight.grad is None:
             weight.grad = torch.zeros_like(weight)
         ix, grads = zip(*entries)
-        weight.grad.index_add_(0, torch.cat(ix), torch.cat(grads))
+        ids = torch.tensor([i for group in ix for i in group], device=weight.device, dtype=torch.long)
+        weight.grad.index_add_(0, ids, torch.cat(grads))
