@@ -5,6 +5,7 @@ import heapq
 import io
 import math
 import unicodedata
+from functools import cached_property
 
 import torch
 from torch import nn
@@ -56,6 +57,28 @@ class Block(nn.Module):
         self.query = nn.Linear(width, width, bias=False)
         self.mix = nn.Sequential(nn.Linear(2 * width, width), nn.Tanh())
         self.gain = nn.Parameter(torch.ones(()))
+
+    @cached_property
+    def _sequence_view(self):
+        # The public GRU sequence kernel uses the very same GRUCell parameters.
+        # A non-registered view keeps optimizer and checkpoint keys unchanged.
+        # Meta initialization consumes no training RNG or device memory.
+        cell = self.sequence
+        view = nn.GRU(cell.input_size, cell.hidden_size, device="meta")
+        for name, parameter in cell.named_parameters():
+            setattr(view, name + "_l0", parameter)
+        return view
+
+    def forward_window(self, words, initial, evidence, padding):
+        # Each attention row can see only the evidence captured at that step.
+        hidden, last = self._sequence_view(words, initial)
+        scores = torch.bmm(evidence, self.query(hidden).unsqueeze(-1)).squeeze(-1)
+        scores = scores / math.sqrt(hidden.size(-1))
+        if padding is not None:
+            scores = scores.masked_fill(padding, -torch.inf)
+        weights = scores.softmax(-1)
+        read = torch.bmm(weights.unsqueeze(1), evidence).squeeze(1)
+        return words + self.gain * self.mix(torch.cat((hidden, read), dim=-1)), last[0]
 
     def forward(self, word, state, evidence):
         state = self.sequence(word, state)
@@ -235,53 +258,62 @@ class Learner(nn.Module):
     def retrieve(self, anchors, context, budget=8, *, local=False):
         if not anchors or budget <= 0:
             return []
+        from bisect import bisect_right
+
         kinds = ("sequence", "inhibits", "bridge")
-        # For sparse CPU graphs, score reachable rows instead of every word.
-        # Keep the original CUDA path to avoid a second device synchronization.
         weight = self.words.weight[: self.last_id + 1]
         sparse = local and not weight.is_cuda and self.last_id >= 4096
-        scores = None if sparse else (weight @ context).cpu().numpy()
+        # Overlap the CUDA projection with first-hop adjacency lookups.
+        projected = None if sparse else weight @ context
+        scores = None
 
         def hop(prefixes):
             nonlocal scores
-            winners = []
-            edges = [
-                (nodes, relations, *self.memory.retrieval_edges(nodes[-1]))
-                for nodes, relations in prefixes
-            ]
-            if not edges:
+            edges, ends = [], []
+            size = 0
+            for nodes, relations in prefixes:
+                ids, types = self.memory.retrieval_edges(nodes[-1])
+                if len(ids):
+                    edges.append((nodes, relations, ids, types))
+                    size += len(ids)
+                    ends.append(size)
+            if not size:
                 return []
             if scores is None:
-                size = sum(len(ids) for _, _, ids, _ in edges)
-                if not size:
-                    return []
-                if size > len(weight) // 3:
-                    scores = (weight @ context).detach().numpy()
-                else:
-                    ix = torch.from_numpy(np.concatenate([e[2] for e in edges]))
-                    selected = (weight.index_select(0, ix) @ context).detach().numpy()
-            offset = 0
-            for nodes, relations, ids, types in edges:
-                if scores is None:
-                    values = selected[offset : offset + len(ids)]
-                    offset += len(ids)
-                else:
-                    values = scores[ids]
+                if projected is not None:
+                    scores = projected.cpu().numpy()
+                elif size > len(weight) // 3:
+                    scores = (weight @ context).numpy()
+            if scores is None:
+                ix = torch.from_numpy(np.concatenate([e[2] for e in edges]))
+                values = (weight.index_select(0, ix) @ context).detach().numpy()
+            else:
+                values = scores[np.concatenate([e[2] for e in edges])]
+            start = 0
+            for (nodes, _, ids, _), end in zip(edges, ends):
                 for n in nodes:
-                    values[ids == n] = -np.inf
-                if len(values) > budget:
-                    cut = np.partition(values, -budget)[-budget]
-                    indexes = np.flatnonzero((values >= cut) & (values > -np.inf))
-                else:
-                    indexes = np.flatnonzero(values > -np.inf)
-                winners.extend(
-                    (
-                        float(values[i]),
-                        (nodes + (int(ids[i]),), relations + (kinds[types[i]],)),
-                    )
-                    for i in indexes
+                    values[start:end][ids == n] = -np.inf
+                start = end
+
+            # Rank this hop once. Keep cutoff ties until nodes and relations
+            # break them in exactly the same order as the full path ranking.
+            if size > budget:
+                cut = np.partition(values, -budget)[-budget]
+                indexes = np.flatnonzero(
+                    values >= cut if cut > -np.inf else values > -np.inf
                 )
-            return [p for _, p in heapq.nlargest(budget, winners)]
+            else:
+                indexes = np.flatnonzero(values > -np.inf)
+
+            def candidates():
+                for j in (indexes.tolist() if len(indexes) <= 128 else indexes):
+                    row = bisect_right(ends, j)
+                    nodes, relations, ids, types = edges[row]
+                    i = j - (ends[row - 1] if row else 0)
+                    path = (nodes + (int(ids[i]),), relations + (kinds[types[i]],))
+                    yield float(values[j]), path
+
+            return [p for _, p in heapq.nlargest(budget, candidates())]
 
         first = hop([((n,), ()) for n in anchors])
         return first + hop(first)
@@ -295,32 +327,37 @@ class Learner(nn.Module):
         hidden, anchors, occurrences = states if states else ([], (), ())
         if source and source not in anchors:
             anchors = (*anchors, source)
-        word = (
-            self.words.weight[source]
-            if _batch is None
-            else _batch.lookup(self.words.weight, [source])[0]
-        )
-        if source and self.spelling_ready and surface is None:
-            surface = self.db.execute(
-                "SELECT token FROM words WHERE id=?", (source,)
-            ).fetchone()[0]
-        if surface and self.spelling_ready and surface not in (ASK, REPLY, END):
-            if _batch is None:
-                encoded = self.spelling.encode(surface)
-            else:
-                if surface not in _batch.spelling:
-                    _batch.spelling[surface] = self.spelling.encode(surface)
-                encoded = _batch.spelling[surface]
-            word = word + F.pad(encoded, (0, self.width - 32))
-        if source:
-            word = word + self.xyz(
-                word.new_tensor(self.memory.frequency.position(source))
+        if _batch is not None and source in _batch.inputs:
+            word = _batch.inputs[source]
+        else:
+            word = (
+                self.words.weight[source]
+                if _batch is None
+                else _batch.lookup(self.words.weight, [source])[0]
             )
+            if source and self.spelling_ready and surface is None:
+                surface = self.db.execute(
+                    "SELECT token FROM words WHERE id=?", (source,)
+                ).fetchone()[0]
+            if surface and self.spelling_ready and surface not in (ASK, REPLY, END):
+                if _batch is None:
+                    encoded = self.spelling.encode(surface)
+                else:
+                    if surface not in _batch.spelling:
+                        _batch.spelling[surface] = self.spelling.encode(surface)
+                    encoded = _batch.spelling[surface]
+                word = word + F.pad(encoded, (0, self.width - 32))
+            if source:
+                word = word + self.xyz(
+                    word.new_tensor(self.memory.frequency.position(source))
+                )
         if occurrences:
             past = torch.stack(occurrences)
             scores = past @ word[:32] / math.sqrt(32)
             recalled = scores.softmax(0) @ past
-            word = word + self.history_gain * F.pad(recalled, (0, self.width - 32))
+            if self.width != 32:
+                recalled = F.pad(recalled, (0, self.width - 32))
+            word = word + self.history_gain * recalled
             if self.enhanced:
                 word = self.reasoner.attend(word, past)
         context = word if not hidden else word + hidden[0].to(word.device)
@@ -338,7 +375,20 @@ class Learner(nn.Module):
             if _batch is None
             else _batch.lookup(self.words.weight, ids)
         )
-        features = rows * word.new_tensor(signs)[:, None]
+        # Positive evidence needs no mask allocation or host-to-device copy.
+        features = rows if -1 not in signs else rows * word.new_tensor(signs)[:, None]
+        # Only block zero feeds retrieval and history. Later blocks can run
+        # as a sequence once this window's causal evidence is available.
+        if _batch is not None and _batch.defer_tail and len(self.blocks) > 1:
+            state = hidden[0] if hidden else torch.zeros_like(word)
+            word, state, attention = self.blocks[0](word, state, features)
+            _batch.tail_evidence.append(features)
+            return (
+                word,
+                ([state, *hidden[1:]], anchors, (*occurrences, state[:32])),
+                paths,
+                attention,
+            )
         next_states = []
         for i, block in enumerate(self.blocks):
             word = word.to(block.gain.device)
@@ -385,6 +435,7 @@ class Learner(nn.Module):
             if batch is None:
                 torch.stack(losses).mean().backward()
             else:
+                batch.flush_tail(self.blocks, states)
                 value = batch.objective(self.words.weight, losses)
                 (value / len(losses)).backward()
                 batch.merge(self.words.weight)
@@ -403,7 +454,7 @@ class Learner(nn.Module):
             )
 
         def scheduled_tokens():
-            # Only independent spelling inputs are batched. Token registration,
+            # Only independent input features are batched. Token registration,
             # retrieval, evidence and optimizer steps stay strictly sequential.
             from itertools import islice
 
@@ -420,6 +471,7 @@ class Learner(nn.Module):
                     )
                     if len(words) > 1:
                         batch.spelling.update(self.spelling.encode_many(words))
+                        batch.prime_inputs(self, words)
                 # A capacity expansion can end a window early. update() replaces
                 # batch, so remaining tokens then use fresh single-word lookups.
                 yield from chunk
@@ -451,6 +503,9 @@ class Learner(nn.Module):
                 count += 1
             if target is None:
                 if token not in (ASK, REPLY, END):
+                    # The spelling objective reads the current final layer.
+                    if batch is not None:
+                        batch.flush_tail(self.blocks, states)
                     spelling_loss = self.spelling.loss(
                         token, self.spelling_context(states)
                     )

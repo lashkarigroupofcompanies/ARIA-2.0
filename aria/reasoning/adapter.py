@@ -21,10 +21,15 @@ class Adapter(nn.Module):
 
     def attend(self, word, past):
         # Same 32-channel interface as ARIA's history_gain, including after widening.
+        # Share the view so PyTorch fuses key and value projection.
+        history = past[None]
         residual, _ = self.context(
-            word[:32][None, None, :], past[None], past[None], need_weights=False
+            word[:32][None, None, :], history, history, need_weights=False
         )
-        return word + F.pad(residual[0, 0], (0, word.numel() - 32))
+        extra = residual[0, 0]
+        if word.numel() != 32:
+            extra = F.pad(extra, (0, word.numel() - 32))
+        return word + extra
 
     def project(self, subject, path):
         state = subject

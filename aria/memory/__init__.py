@@ -107,6 +107,7 @@ class Memory:
             raise ValueError("Expected integer offsets 0 <= start < end")
         self._db.execute("BEGIN IMMEDIATE")
         try:
+            self.frequency._begin_batch()
             if self.offset(stream) != start:
                 raise ValueError("Batch start differs from the committed cursor")
             yield self
@@ -119,6 +120,7 @@ class Memory:
             self._db.rollback()
             raise
         finally:
+            self.frequency._end_batch()
             self._cache.clear()
             self._cache_bytes = 0
 
@@ -156,12 +158,23 @@ class Memory:
 
     def observe(self, source, target):
         """Reactivate archived evidence and track first observations for optional aging."""
+        if not self._db.in_transaction:
+            raise RuntimeError("Edge updates require an active batch")
         old = self._db.execute("DELETE FROM dormant_edges WHERE source=? AND target=? RETURNING weight",
                                (source,target)).fetchone()
         delta = 1. + (old[0] if old else 0.)
+        if not math.isfinite(delta):
+            raise ValueError("Edge delta must be finite")
         entry = self._cache.get(source)
         if entry is None or entry[3] < 128:
-            self.add_edges([(source, target, delta)])
+            # Single updates need neither a Python generator nor two vector
+            # comparisons over all neighbours. Numeric IDs are sorted.
+            if entry is not None:
+                ids, types, _, numeric = entry
+                at = int(ids[:numeric].searchsorted(target))
+                if delta <= 0 or at == numeric or ids[at] != target or types[at] != 0:
+                    self._discard(source)
+            self._db.execute(_UPSERT, (source, target, delta))
         else:
             # A common token can have tens of thousands of outgoing edges.
             # Avoid rebuilding all those Python rows after seeing one new edge.
