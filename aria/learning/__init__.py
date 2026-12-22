@@ -255,7 +255,7 @@ class Learner(nn.Module):
         )
 
     @torch.no_grad()
-    def retrieve(self, anchors, context, budget=8, *, local=False):
+    def retrieve(self, anchors, context, budget=8, *, local=False, _scores=None):
         if not anchors or budget <= 0:
             return []
         from bisect import bisect_right
@@ -264,8 +264,8 @@ class Learner(nn.Module):
         weight = self.words.weight[: self.last_id + 1]
         sparse = local and not weight.is_cuda and self.last_id >= 4096
         # Overlap the CUDA projection with first-hop adjacency lookups.
-        projected = None if sparse else weight @ context
-        scores = None
+        projected = None if sparse or _scores is not None else weight @ context
+        scores = _scores
 
         def hop(prefixes):
             nonlocal scores
@@ -323,10 +323,7 @@ class Learner(nn.Module):
             return self.words.weight.new_zeros(32)
         return states[0][-1][:32].to(self.words.weight.device)
 
-    def step(self, source, states=None, surface=None, *, _batch=None):
-        hidden, anchors, occurrences = states if states else ([], (), ())
-        if source and source not in anchors:
-            anchors = (*anchors, source)
+    def _source_input(self, source, surface, _batch):
         if _batch is not None and source in _batch.inputs:
             word = _batch.inputs[source]
         else:
@@ -351,6 +348,13 @@ class Learner(nn.Module):
                 word = word + self.xyz(
                     word.new_tensor(self.memory.frequency.position(source))
                 )
+        return word
+
+    def step(self, source, states=None, surface=None, *, _batch=None):
+        hidden, anchors, occurrences = states if states else ([], (), ())
+        if source and source not in anchors:
+            anchors = (*anchors, source)
+        word = self._source_input(source, surface, _batch)
         if occurrences:
             past = torch.stack(occurrences)
             scores = past @ word[:32] / math.sqrt(32)
@@ -421,26 +425,35 @@ class Learner(nn.Module):
         losses = []
         total = count = 0
 
-        if self.engine not in ("reference", "auto", "window"):
+        if self.engine not in ("reference", "auto", "window", "stream"):
             raise ValueError("Unknown training engine")
-        fast = self.engine == "window" or (
+        fast = self.engine in ("window", "stream") or (
             self.engine == "auto" and self.last_id >= 4096
         )
-        batch = Window() if fast else None
+        stream = (self.engine == "stream" and self.enhanced and self.width == 32
+                  and self.words.weight.dtype == torch.float32)
+        window_type = Window
+        if stream:
+            from .stream import StreamWindow
+            window_type = StreamWindow
+        batch = window_type() if fast else None
         previous_surface = None
 
         def update():
-            nonlocal batch, total
+            nonlocal batch, total, states
             self.optimizer.zero_grad(set_to_none=True)
             if batch is None:
                 torch.stack(losses).mean().backward()
             else:
-                batch.flush_tail(self.blocks, states)
+                if stream:
+                    states = batch.finish(self, states)
+                else:
+                    batch.flush_tail(self.blocks, states)
                 value = batch.objective(self.words.weight, losses)
                 (value / len(losses)).backward()
                 batch.merge(self.words.weight)
                 total += value.detach().item()
-                batch = Window()
+                batch = window_type()
             nn.utils.clip_grad_norm_(self.parameters(), 1.0, error_if_nonfinite=True)
             self.optimizer.step()
             losses.clear()
@@ -494,6 +507,10 @@ class Learner(nn.Module):
                     )
                     losses.append(loss)
                     total += loss.detach().item()
+                elif stream:
+                    word = self._source_input(previous, previous_surface, batch)
+                    batch.queue(word, previous, target, self.last_id + 1)
+                    losses.append(None)
                 else:
                     hidden, states, _, _ = self.step(
                         previous, states, previous_surface, _batch=batch
@@ -502,9 +519,13 @@ class Learner(nn.Module):
                     losses.append(None)
                 count += 1
             if target is None:
+                # Unknown targets require the exact previous vocabulary and
+                # final-layer context before their spelling and registration.
+                if stream:
+                    states = batch.finish(self, states)
                 if token not in (ASK, REPLY, END):
                     # The spelling objective reads the current final layer.
-                    if batch is not None:
+                    if batch is not None and not stream:
                         batch.flush_tail(self.blocks, states)
                     spelling_loss = self.spelling.loss(
                         token, self.spelling_context(states)
@@ -526,7 +547,10 @@ class Learner(nn.Module):
                 target = self.memory.frequency.encode([token])[0]
                 self.last_id = target
             if previous is not None:
-                self.memory.observe(previous, target)
+                if stream:
+                    batch.observe(self.memory, previous, target)
+                else:
+                    self.memory.observe(previous, target)
             normalized = token.casefold()
             if normalized in ("not", "never", "nahi", "nahin", "नहीं"):
                 pending_negative = lexical_anchor
@@ -547,7 +571,10 @@ class Learner(nn.Module):
                 "can",
             ):
                 if pending_negative is not None:
-                    self.memory.link(pending_negative, target, "inhibits")
+                    if stream:
+                        batch.observe(self.memory, pending_negative, target, "inhibits")
+                    else:
+                        self.memory.link(pending_negative, target, "inhibits")
                 lexical_anchor, pending_negative = target, None
             previous = target
             previous_surface = token

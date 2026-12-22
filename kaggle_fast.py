@@ -1,7 +1,8 @@
 """Resume the existing 14-file R5 run in Kaggle after stopping the old trainer.
 
     # Optional notebook settings. Defaults use up to two available GPUs.
-    ARIA_DEVICES = "cuda:0,cuda:1"  # or "cuda:0", "cpu", "auto"
+    ARIA_DEVICES = "auto"  # or pin "cuda:0,cuda:1", "cuda:0", "cpu"
+    ARIA_ENGINE = "tune"   # or "stream" to skip calibration, "auto" for old behavior
     ARIA_SAVE_ROWS = 512
     %run -i /kaggle/working/ARIA-2.0/kaggle_fast.py
 
@@ -91,7 +92,105 @@ def _display():
     return lambda line: print(line, flush=True)
 
 
-def train(data_files, devices="auto", max_rows=512):
+def _trial(memory, sample, rows, devices, engine):
+    """Warm up two records and time training inside a rollback-only transaction."""
+    import torch
+    from aria.learning import Learner
+
+    class Discard(Exception):
+        pass
+
+    path, stream, pos, _ = sample
+    model = Learner(memory, devices=devices)
+    model.engine = engine
+    byte = pos
+    metrics = []
+
+    def sync():
+        for name in devices:
+            if name != "cpu":
+                torch.cuda.synchronize(name)
+
+    try:
+        with memory.batch(stream, pos, pos + sum(map(len, rows))):
+            for j, row in enumerate(rows):
+                if j == 2:
+                    sync()
+                    start = monotonic()
+                value, count, _, _ = model.train_record(
+                    row, stream, byte, jsonl=path.suffix.lower() == ".jsonl"
+                )
+                metrics.append((value, count))
+                byte += len(row)
+            sync()
+            elapsed = max(monotonic() - start, 1e-6)
+            raise Discard
+    except Discard:
+        if memory.offset(stream) != pos:
+            raise RuntimeError("Calibration cursor moved.")
+    return elapsed, metrics
+
+
+def _tune(offsets, devices, allow_single):
+    """Compare identical upcoming records on an isolated SQLite snapshot."""
+    import math
+    import sqlite3
+    from tempfile import TemporaryDirectory
+
+    import torch
+    from aria.memory import Memory
+    from aria.reasoning.checkpoint import readonly
+
+    sample = next(s for s in offsets if s[2] < s[3])
+    path, _, pos, _ = sample
+    with path.open("rb") as f:
+        f.seek(pos)
+        rows = list(islice(f, 42))
+    if len(rows) < 10:
+        return "stream", devices
+    print(f"Calibrating on a temporary copy | {path.name} | 2 warm-up + {len(rows)-2} timed rows"
+          " | excludes checkpoint saves", flush=True)
+    choices = [("auto", devices), ("stream", devices)]
+    if allow_single and len(devices) > 1:
+        choices.append(("stream", devices[:1]))
+    best, reference = None, None
+    with TemporaryDirectory(dir=TARGET.parent) as folder:
+        snapshot = Path(folder) / "trial.db"
+        with closing(readonly(TARGET)) as src, closing(sqlite3.connect(snapshot)) as dest:
+            src.backup(dest)
+        for engine, selected in choices:
+            label = f"{engine} on {','.join(selected)}"
+            print(f"Checking {label} ...", flush=True)
+            try:
+                gpu_ids = [int(d.split(":")[1]) for d in selected if d != "cpu"]
+                with torch.random.fork_rng(devices=gpu_ids), closing(Memory(str(snapshot))) as memory:
+                    elapsed, metrics = _trial(memory, sample, rows, selected, engine)
+            except torch.cuda.OutOfMemoryError:
+                print(f"Skipping {label} (out of GPU memory)", flush=True)
+                continue
+            finally:
+                gc.collect()
+                if devices != ["cpu"]:
+                    torch.cuda.empty_cache()
+            if not all(math.isfinite(v) for v, n in metrics):
+                raise ValueError("Non-finite loss during calibration.")
+            if reference is None:
+                reference = metrics
+            if any(n != m or abs(v-u) > 0.01 * max(1, n)
+                   for (v, n), (u, m) in zip(metrics, reference)):
+                print(f"Skipping {label} (token count or loss diverged)", flush=True)
+                continue
+            tokens = sum(n for v, n in metrics[2:])
+            print(f"{label} | {(len(rows)-2)/elapsed:.2f} lines/s | {tokens/elapsed:.1f} tokens/s",
+                  flush=True)
+            if best is None or elapsed < best[0]:
+                best = elapsed, engine, selected
+    if best is None:
+        raise RuntimeError("No configuration fit on the available GPUs.")
+    return best[1], best[2]
+
+
+def train(data_files, devices="auto", max_rows=512, engine="stream"):
     import torch
     from aria.learning import Learner
     from aria.memory import Memory
@@ -99,6 +198,9 @@ def train(data_files, devices="auto", max_rows=512):
 
     if type(max_rows) is not int or max_rows < 1:
         raise ValueError("ARIA_SAVE_ROWS must be a positive integer.")
+    if engine not in ("auto", "stream", "tune"):
+        raise ValueError("Set ARIA_ENGINE to tune, stream or auto.")
+    allow_single = devices == "auto"
     count = torch.cuda.device_count()
     if devices == "auto":
         devices = ("cpu", "cuda:0", "cuda:0,cuda:1")[min(count, 2)]
@@ -112,7 +214,10 @@ def train(data_files, devices="auto", max_rows=512):
         print("Already complete. No training required.", flush=True)
         return
 
-    print(f"Devices {devices} | one epoch | save every {max_rows} rows and each 1%", flush=True)
+    if engine == "tune":
+        engine, devices = _tune(offsets, devices, allow_single)
+    print(f"Training {engine} | devices {devices} | one epoch | "
+          f"save every {max_rows} rows and each 1%", flush=True)
     show = _display()
     window = 32
     epoch_total = sum(total for total, _, _ in info)
@@ -123,7 +228,7 @@ def train(data_files, devices="auto", max_rows=512):
         if validate(db, sources, 1, bind=True) != offsets:
             raise RuntimeError("Another trainer advanced the checkpoint during setup.")
         model = Learner(memory, devices=devices)
-        model.engine = "auto"
+        model.engine = engine
         for i, ((path, stream, pos, size), (total, done, stamp)) in enumerate(zip(offsets, info), 1):
             prefix, prior = prior, prior + total
             if done == total:
@@ -172,7 +277,9 @@ def train(data_files, devices="auto", max_rows=512):
                             break
                         except torch.cuda.OutOfMemoryError:
                             engine = model.engine
-                            if engine == "window" or (engine == "auto" and model.last_id >= 4096):
+                            if engine == "stream":
+                                engine = "auto"
+                            elif engine == "auto" and model.last_id >= 4096:
                                 engine = "reference"
                             elif window > 1:
                                 window //= 2
@@ -196,7 +303,7 @@ def train(data_files, devices="auto", max_rows=512):
                                f"{(done-initial)/elapsed:.2f} lines/s | {file_tokens/elapsed:.1f} tokens/s | "
                                f"batch loss {mean}")
                     show(message)
-                    if done == milestone:
+                    if done == milestone or done - initial == limit:
                         print(message, flush=True)
         if any(pos != size for _, _, pos, size in validate(db, sources, 1, bind=True)):
             raise RuntimeError("Unfinished training streams remain.")
@@ -217,7 +324,8 @@ def _launch():
                 sys.modules.pop(name, None)
         importlib.invalidate_caches()
         torch.set_num_threads(1)
-        train(DATA_FILES, globals().get("ARIA_DEVICES", "auto"), globals().get("ARIA_SAVE_ROWS", 512))
+        train(DATA_FILES, globals().get("ARIA_DEVICES", "auto"),
+              globals().get("ARIA_SAVE_ROWS", 512), globals().get("ARIA_ENGINE", "tune"))
     except KeyboardInterrupt:
         print("Stopped. Rerun this cell to resume at the last committed row.", flush=True)
         raise
